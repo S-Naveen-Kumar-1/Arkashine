@@ -44,10 +44,13 @@ import {
 } from '../redux/actions/bleActions';
 import ActiveFarmerBanner from '../components/ActiveFarmerBanner';
 import ActiveDeviceBanner from '../components/ActiveDeviceBanner';
+import KeepNearDeviceNote from '../components/KeepNearDeviceNote';
+import useKeepScreenOn from '../hooks/useKeepScreenOn';
 
 const MOTOR_DURATION = 60;
 
 export function TimerScreen({ navigation, route }) {
+  useKeepScreenOn();
   const theme = useTheme();
   const T = theme.colors;
   const dispatch = useDispatch();
@@ -283,6 +286,7 @@ export function TimerScreen({ navigation, route }) {
       />
       <ActiveFarmerBanner />
       <ActiveDeviceBanner deviceType="ph_bottle" />
+      <KeepNearDeviceNote />
 
       <ScrollView
         style={{ flex: 1 }}

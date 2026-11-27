@@ -29,11 +29,14 @@ import {
 } from '../redux/actions/bleActions';
 import ActiveFarmerBanner from '../components/ActiveFarmerBanner';
 import ActiveDeviceBanner from '../components/ActiveDeviceBanner';
+import KeepNearDeviceNote from '../components/KeepNearDeviceNote';
+import useKeepScreenOn from '../hooks/useKeepScreenOn';
 
 const FILTER_WAIT_SECONDS = 5 * 60;
 const SETTLE_WAIT_SECONDS = 60;
 
 export default function FilterWaitScreen({ navigation, route }) {
+  useKeepScreenOn();
   const theme = useTheme();
   const T = theme.colors;
   const dispatch = useDispatch();
@@ -140,6 +143,7 @@ export default function FilterWaitScreen({ navigation, route }) {
       />
       <ActiveFarmerBanner />
       <ActiveDeviceBanner deviceType="soilsaathi" />
+      <KeepNearDeviceNote />
 
       <View style={s.body}>
         {!ready ? (

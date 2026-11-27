@@ -68,6 +68,11 @@ function ActiveDeviceBanner(
   const devices = useSelector(s => s.userDevices?.devices || []);
   const loading = useSelector(s => s.userDevices?.loadingDevices);
   const active = useSelector(s => s.userDevices?.activeTestDevices?.[key]);
+  // Bluetooth link: after an unexpected drop the app reconnects in the
+  // background (bleActions auto-reconnect) — show that here instead of a
+  // red "Device disconnected" toast.
+  const reconnecting = useSelector(s => s.ble?.reconnecting);
+  const reconnectingName = useSelector(s => s.ble?.reconnectingDevice?.name);
 
   const candidates = useMemo(
     () => devicesOfType(devices, deviceType),
@@ -136,6 +141,21 @@ function ActiveDeviceBanner(
         />
       )}
 
+      {reconnecting ? (
+        <View
+          style={[
+            s.linkRow,
+            { borderColor: WARN, backgroundColor: `${WARN}14` },
+          ]}
+        >
+          <ActivityIndicator size="small" color={WARN} />
+          <Text style={[s.linkText, { color: T.text }]} numberOfLines={2}>
+            Reconnecting to {reconnectingName || 'device'}… keep your phone
+            near the device.
+          </Text>
+        </View>
+      ) : null}
+
       <Modal
         visible={pickerOpen}
         animationType="slide"
@@ -201,6 +221,17 @@ function ActiveDeviceBanner(
 export default forwardRef(ActiveDeviceBanner);
 
 const s = StyleSheet.create({
+  linkRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    borderWidth: 1,
+    borderRadius: Radius.md,
+    paddingVertical: Spacing.sm,
+    paddingHorizontal: Spacing.md,
+    marginTop: Spacing.sm,
+  },
+  linkText: { flex: 1, fontSize: 13, fontWeight: '600' },
 
   modalRoot: { flex: 1 },
   modalHeader: {

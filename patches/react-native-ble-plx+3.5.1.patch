@@ -1,0 +1,130 @@
+diff --git a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/BlePlxModule.java b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/BlePlxModule.java
+index d4ef9c5..4df12ec 100644
+--- a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/BlePlxModule.java
++++ b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/BlePlxModule.java
+@@ -412,7 +412,12 @@ public class BlePlxModule extends ReactContextBaseJavaModule {
+         public void onEvent(ConnectionState connectionState) {
+           if (connectionState == ConnectionState.DISCONNECTED) {
+             WritableArray event = Arguments.createArray();
+-            event.pushNull();
++            BleError disconnectionError = bleAdapter.consumeDisconnectionError(deviceId);
++            if (disconnectionError != null) {
++              event.pushString(errorConverter.toJs(disconnectionError));
++            } else {
++              event.pushNull();
++            }
+             WritableMap device = Arguments.createMap();
+             device.putString("id", deviceId);
+             event.pushMap(device);
+diff --git a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleAdapter.java b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleAdapter.java
+index 07f0995..a2798a0 100644
+--- a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleAdapter.java
++++ b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleAdapter.java
+@@ -76,6 +76,12 @@ public interface BleAdapter {
+     OnSuccessCallback<Device> onSuccessCallback,
+     OnErrorCallback onErrorCallback);
+ 
++  /**
++   * Returns and clears the error that terminated the last connection to the device, or null when the
++   * connection ended without an error (e.g. cancelled by the app).
++   */
++  BleError consumeDisconnectionError(String deviceIdentifier);
++
+   void isDeviceConnected(
+     String deviceIdentifier,
+     OnSuccessCallback<Boolean> onSuccessCallback,
+diff --git a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleModule.java b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleModule.java
+index 44392b6..0ea50fb 100755
+--- a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleModule.java
++++ b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/adapter/BleModule.java
+@@ -48,7 +48,9 @@ import com.polidea.rxandroidble2.scan.ScanSettings;
+ import java.util.ArrayList;
+ import java.util.HashMap;
+ import java.util.List;
++import java.util.Locale;
+ import java.util.UUID;
++import java.util.concurrent.ConcurrentHashMap;
+ import java.util.concurrent.TimeUnit;
+ 
+ import io.reactivex.BackpressureStrategy;
+@@ -71,6 +73,10 @@ public class BleModule extends ReactContextBaseJavaModule implements BleAdapter
+ 
+   private final HashMap<String, RxBleConnection> activeConnections = new HashMap<>();
+ 
++  // Error that terminated the connection, keyed by upper-case MAC. Written before the DISCONNECTED
++  // event is emitted and consumed (removed) by the module when it builds the disconnection event.
++  private final ConcurrentHashMap<String, BleError> disconnectionErrors = new ConcurrentHashMap<>();
++
+   private final SparseArray<Service> discoveredServices = new SparseArray<>();
+ 
+   private final SparseArray<Characteristic> discoveredCharacteristics = new SparseArray<>();
+@@ -416,6 +422,14 @@ public class BleModule extends ReactContextBaseJavaModule implements BleAdapter
+       onSuccessCallback, onConnectionStateChangedCallback, onErrorCallback);
+   }
+ 
++  @Override
++  public BleError consumeDisconnectionError(String deviceIdentifier) {
++    if (deviceIdentifier == null) {
++      return null;
++    }
++    return disconnectionErrors.remove(deviceIdentifier.toUpperCase(Locale.US));
++  }
++
+   @Override
+   public void cancelDeviceConnection(String deviceIdentifier,
+                                      OnSuccessCallback<Device> onSuccessCallback,
+@@ -1237,10 +1251,18 @@ public class BleModule extends ReactContextBaseJavaModule implements BleAdapter
+                                    final OnErrorCallback onErrorCallback) {
+ 
+     final SafeExecutor<Device> safeExecutor = new SafeExecutor<>(onSuccessCallback, onErrorCallback);
++    final String disconnectionErrorKey = device.getMacAddress().toUpperCase(Locale.US);
++
++    // A new connection attempt must never report an error left over from a previous connection.
++    disconnectionErrors.remove(disconnectionErrorKey);
+ 
+     Observable<RxBleConnection> connect = device
+       .establishConnection(autoConnect)
+       .doOnSubscribe(disposable -> onConnectionStateChangedCallback.onEvent(ConnectionState.CONNECTING))
++      // Placed directly upstream of doFinally: doOnError runs before the error is forwarded, and
++      // doFinally only runs its action after forwarding onError, so the error is always stored before
++      // the DISCONNECTED event below. A plain dispose (cancelDeviceConnection) stores nothing -> null.
++      .doOnError(throwable -> disconnectionErrors.put(disconnectionErrorKey, errorConverter.toError(throwable)))
+       .doFinally(() -> {
+         safeExecutor.error(BleErrorUtils.cancelled());
+         onDeviceDisconnected(device);
+diff --git a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/converter/BleErrorToJsObjectConverter.java b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/converter/BleErrorToJsObjectConverter.java
+index 370f135..140bfd4 100644
+--- a/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/converter/BleErrorToJsObjectConverter.java
++++ b/node_modules/react-native-ble-plx/android/src/main/java/com/bleplx/converter/BleErrorToJsObjectConverter.java
+@@ -1,6 +1,7 @@
+ package com.bleplx.converter;
+ 
+ import com.bleplx.adapter.errors.BleError;
++import com.bleplx.adapter.errors.BleErrorCode;
+ import com.facebook.react.bridge.Arguments;
+ import com.facebook.react.bridge.ReadableArray;
+ import com.facebook.react.bridge.WritableArray;
+@@ -22,8 +23,13 @@ public class BleErrorToJsObjectConverter {
+     stringBuilder.append("\"errorCode\":");
+     stringBuilder.append(error.errorCode.code);
+ 
++    // For DeviceDisconnected the androidCode is the GATT/HCI disconnect status (8, 19, 22, 133...),
++    // not an ATT error, so it is always reported as androidErrorCode.
++    boolean isDisconnectStatus = error.errorCode == BleErrorCode.DeviceDisconnected
++      && error.androidCode != null && error.androidCode >= 0;
++
+     stringBuilder.append(",\"attErrorCode\":");
+-    if (error.androidCode == null || error.androidCode >= 0x80 || error.androidCode < 0) {
++    if (isDisconnectStatus || error.androidCode == null || error.androidCode >= 0x80 || error.androidCode < 0) {
+       stringBuilder.append("null");
+     } else {
+       stringBuilder.append(error.androidCode.intValue());
+@@ -32,7 +38,7 @@ public class BleErrorToJsObjectConverter {
+     stringBuilder.append(",\"iosErrorCode\": null");
+ 
+     stringBuilder.append(",\"androidErrorCode\":");
+-    if (error.androidCode == null || error.androidCode < 0x80) {
++    if (!isDisconnectStatus && (error.androidCode == null || error.androidCode < 0x80)) {
+       stringBuilder.append("null");
+     } else {
+       stringBuilder.append(error.androidCode.intValue());

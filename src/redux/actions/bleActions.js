@@ -40,6 +40,8 @@ import {
   BLE_VERSION_UPDATE,
   BLE_SYSTEM_INFO,
   CAL_POINT_DONE,
+  BLE_LINK_LOST,
+  BLE_RECONNECT_STOPPED,
 } from '../../config/actionTypes';
 import { requestBLEPermissions } from '../../utils/permissions';
 
@@ -67,6 +69,40 @@ const _intentionallyDisconnectedDeviceIds = new Set();
 // While set, a late disconnect event is treated as intentional (no toast, no
 // auto-reconnect) and stray commands are dropped without a toast.
 let _loggedOut = false;
+
+// ─── Auto-reconnect (autoConnect) state ────────────────────────────────────
+// An unexpected drop no longer shows a red "Device disconnected" toast with a
+// single 6s retry. Instead the link is marked down (BLE_LINK_LOST — test
+// state is kept), and _reconnect drives a background reconnect using
+// Android's autoConnect: the OS keeps watching for the device and connects
+// as soon as it is reachable again, like a smartwatch/fitness band does.
+// If an attempt errors (Bluetooth off, GATT 133…), it is retried with
+// back-off until the user disconnects, switches device or logs out.
+//
+//   _reconnect = { id, name, attempt, startedAt, running, cancelled,
+//                  waiters: [resolve…], pending: {…acks waiting at drop} }
+let _reconnect = null;
+const RECONNECT_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
+// How long a command sent while the link is down waits for the reconnect
+// before telling the user the device can't be reached.
+const LINK_WAIT_MS = 20_000;
+// Last adapter state seen by initBLE's listener — lets a drop be attributed
+// to "phone Bluetooth turned OFF", and resumes reconnecting when it's back on.
+let _adapterState = 'Unknown';
+let _adapterSub = null;
+// The one active onDisconnected subscription. ble-plx keys these by device
+// id, so a stale one would also fire for later connect attempts to the same
+// device — always remove the previous one before arming a new one.
+let _disconnectSub = null;
+// Rate-limit for the "reconnecting / can't reach device" toasts, so several
+// commands waiting at once only show one message.
+const _toastShownAt = {};
+function _toastOnce(key, opts, gapMs = 8_000) {
+  const now = Date.now();
+  if (_toastShownAt[key] && now - _toastShownAt[key] < gapMs) return;
+  _toastShownAt[key] = now;
+  showMessage(opts);
+}
 
 // ─── FIX: mixing-completion tracking (module scope — survives remounts) ───
 // _prevMotorStatus: last MOTORSTATUS we saw, so we can detect a
@@ -324,12 +360,17 @@ export const ac = {
   deviceVersion: v => ({ type: BLE_DEVICE_VERSION, payload: v }),
   versionUpdate: v => ({ type: BLE_VERSION_UPDATE, payload: v }),
   systemInfo: v => ({ type: BLE_SYSTEM_INFO, payload: v }),
+  linkLost: d => ({ type: BLE_LINK_LOST, payload: d }),
+  reconnectStopped: () => ({ type: BLE_RECONNECT_STOPPED }),
 
   log: (tag, message) => ({
     type: BLE_DEBUG_LOG,
     payload: {
       id: Date.now() + Math.random(),
-      time: new Date().toLocaleTimeString(),
+      ts: Date.now(),
+      // Date + time: logs are saved across app restarts (bleLogStorage), so
+      // the day matters when a customer shares them later.
+      time: _logTime(new Date()),
       tag,
       message,
       fullText: `[${tag}] ${message}`,
@@ -337,18 +378,45 @@ export const ac = {
   }),
 };
 
+function _pad2(n) {
+  return n < 10 ? `0${n}` : `${n}`;
+}
+function _logTime(d) {
+  return `${_pad2(d.getDate())}/${_pad2(d.getMonth() + 1)} ${_pad2(
+    d.getHours(),
+  )}:${_pad2(d.getMinutes())}:${_pad2(d.getSeconds())}`;
+}
+
+// Called on every DeviceScanScreen mount — keep a single adapter listener.
 export const initBLE = () => dispatch => {
-  bleManager.onStateChange(state => {
+  _adapterSub?.remove();
+  _adapterSub = bleManager.onStateChange(state => {
+    const prev = _adapterState;
+    _adapterState = state;
     dispatch(ac.bleStateChanged(state));
-    dispatch(ac.log('BLE', `Adapter → ${state}`));
+    if (state === prev) return;
+    if (state === 'PoweredOff') {
+      dispatch(ac.log('BLUETOOTH', 'PHONE side — phone Bluetooth turned OFF'));
+    } else if (state === 'PoweredOn' && prev === 'PoweredOff') {
+      dispatch(ac.log('BLUETOOTH', 'PHONE side — phone Bluetooth turned ON'));
+    } else {
+      dispatch(ac.log('BLE', `Adapter → ${state}`));
+    }
+    // Bluetooth back on while a reconnect is waiting → try right away.
+    if (state === 'PoweredOn' && _reconnect && !_reconnect.running) {
+      _scheduleReconnectAttempt(_reconnect, dispatch, 500);
+    }
   }, true);
 };
 
 const SCAN_TIMEOUT_MS = 15_000;
 
 export const startScan = () => async dispatch => {
-  clearTimeout(_reconnectTimer);
-  _reconnectTimer = null;
+  // Leave a running auto-reconnect alone — its retry timer lives here too.
+  if (!_reconnect) {
+    clearTimeout(_reconnectTimer);
+    _reconnectTimer = null;
+  }
   const granted = await requestBLEPermissions();
   if (!granted) {
     dispatch(ac.log('SCAN', 'Permissions denied'));
@@ -622,6 +690,13 @@ async function _sendJSON(payload, dispatch) {
     }
   }
 
+  if ((!_device || !_config) && _reconnect) {
+    // Link dropped and is being restored — wait for it instead of failing.
+    if (!(await _ensureLink(dispatch))) {
+      dispatch(ac.log('CMD', `Device unreachable — dropped ${JSON.stringify(payload)}`));
+      return false;
+    }
+  }
   if (!_device || !_config) {
     dispatch(ac.log('CMD', 'Not connected — dropped'));
     return false;
@@ -1346,27 +1421,306 @@ function startNotifications(device, cfg, dispatch) {
   dispatch(ac.log('NOTIFY', 'Subscribed ✅'));
 }
 
-// Registers the disconnect handler on `conn` and, on a successful
-// auto-reconnect, re-registers itself on the new connection object.
-// Without re-arming here, only the *first* disconnect after connectDevice()
-// is ever observed — a second drop leaves Redux stuck on "connected" with
-// no further reconnect attempt.
-function _armDisconnectHandler(conn, dispatch) {
-  conn.onDisconnected(() => {
-    // 1. If this device was intentionally disconnected (by user or device switch), ignore cleanly
-    if (_intentionallyDisconnectedDeviceIds.has(conn.id)) {
-      _intentionallyDisconnectedDeviceIds.delete(conn.id);
-      dispatch(ac.log('DISCONNECT', `Clean disconnect from intentional switch ${conn.id}`));
+// ─── Disconnect reason (status code + which side ended the link) ──────────
+// Android GATT status codes reported with a disconnect. The status reaches JS
+// through the patched react-native-ble-plx (patches/), as
+// error.androidErrorCode on the onDisconnected callback.
+const GATT_STATUS = {
+  0: ['PHONE', 'connection closed normally'],
+  8: ['DEVICE', 'device stopped responding — out of range, powered off or signal lost'],
+  19: ['DEVICE', 'device closed the connection'],
+  22: ['PHONE', 'phone closed the connection'],
+  34: ['DEVICE', 'device stopped responding (link timeout)'],
+  62: ['PHONE', 'connection could not be established'],
+  133: ['UNKNOWN', 'Android Bluetooth error (GATT_ERROR) — connection failed'],
+  147: ['DEVICE', 'connection timed out — device did not answer'],
+  257: ['PHONE', 'Android Bluetooth failure (GATT_FAILURE)'],
+};
+
+function _statusCodeOf(error) {
+  if (!error) return null;
+  const c = error.androidErrorCode;
+  if (c !== null && c !== undefined && Number(c) >= 0) return Number(c);
+  const m = /status\D{0,3}(\d{1,3})/i.exec(`${error.message || ''} ${error.reason || ''}`);
+  return m ? Number(m[1]) : null;
+}
+
+// → { side: 'PHONE'|'DEVICE'|'UNKNOWN', code, text }
+function _describeDisconnect(error) {
+  if (_adapterState === 'PoweredOff') {
+    return { side: 'PHONE', code: null, text: 'phone Bluetooth turned OFF' };
+  }
+  const code = _statusCodeOf(error);
+  if (code !== null && GATT_STATUS[code]) {
+    const [side, text] = GATT_STATUS[code];
+    return { side, code, text };
+  }
+  if (code !== null) {
+    return { side: 'UNKNOWN', code, text: `unrecognised status ${code}` };
+  }
+  return {
+    side: 'UNKNOWN',
+    code: null,
+    text: error?.message
+      ? `no status code (${error.message})`
+      : 'no reason reported by Android',
+  };
+}
+
+function _formatReason(r) {
+  return `${r.side} side — ${r.text}${r.code !== null ? ` (status ${r.code})` : ''}`;
+}
+
+// Connect/reconnect failures carry a BleError too (errorCode + optional
+// androidErrorCode / reason).
+function _describeBleError(e) {
+  const code = _statusCodeOf(e);
+  const known = code !== null ? GATT_STATUS[code] : null;
+  const base = e?.message || String(e);
+  return known ? `${base} — ${known[1]} (status ${code})` : base;
+}
+
+// ─── Auto-reconnect helpers ─────────────────────────────────────────────────
+function _scheduleReconnectAttempt(r, dispatch, delay) {
+  clearTimeout(_reconnectTimer);
+  _reconnectTimer = setTimeout(() => _reconnectAttempt(r, dispatch), delay);
+}
+
+function _startAutoReconnect(id, name, pending, dispatch) {
+  _stopAutoReconnect(dispatch, null);
+  const r = {
+    id,
+    name,
+    attempt: 0,
+    startedAt: Date.now(),
+    running: false,
+    cancelled: false,
+    waiters: [],
+    pending,
+  };
+  _reconnect = r;
+  dispatch(ac.linkLost({ id, name }));
+  _scheduleReconnectAttempt(r, dispatch, 1_000);
+}
+
+// Cancels a running auto-reconnect (user disconnect, device switch, logout,
+// manual connect). `why` is logged when given.
+function _stopAutoReconnect(dispatch, why) {
+  const r = _reconnect;
+  clearTimeout(_reconnectTimer);
+  _reconnectTimer = null;
+  if (!r) return;
+  r.cancelled = true;
+  _reconnect = null;
+  r.waiters.splice(0).forEach(w => w(false));
+  if (r.running) {
+    // Abort the pending autoConnect request so Android stops looking.
+    bleManager.cancelDeviceConnection(r.id).catch(() => {});
+  }
+  if (why) dispatch(ac.log('RECONNECT', `Stopped — ${why}`));
+  dispatch(ac.reconnectStopped());
+}
+
+async function _reconnectAttempt(r, dispatch) {
+  if (r.cancelled || _reconnect !== r || r.running) return;
+  if (_loggedOut) {
+    _stopAutoReconnect(dispatch, 'logged out');
+    return;
+  }
+  if (_adapterState === 'PoweredOff') {
+    // initBLE's listener restarts us when Bluetooth comes back on.
+    dispatch(ac.log('RECONNECT', 'Waiting — phone Bluetooth is OFF'));
+    return;
+  }
+  r.running = true;
+  r.attempt += 1;
+  const label = r.name || r.id;
+  dispatch(
+    ac.log('RECONNECT', `Attempt ${r.attempt} — autoConnect, waiting for ${label} to be reachable…`),
+  );
+  let conn = null;
+  try {
+    // autoConnect: no timeout — Android connects whenever the device is in
+    // range again. Cancelled via cancelDeviceConnection in _stopAutoReconnect.
+    conn = await bleManager.connectToDevice(r.id, { autoConnect: true });
+    if (r.cancelled || _reconnect !== r) {
+      conn.cancelConnection().catch(() => {});
+      return;
+    }
+    await conn.discoverAllServicesAndCharacteristics();
+    try {
+      const mtu = await conn.requestMTU(512);
+      dispatch(ac.log('RECONNECT', `MTU negotiated: ${mtu}`));
+    } catch (mtuErr) {
+      dispatch(ac.log('RECONNECT', `MTU request non-fatal: ${mtuErr.message}`));
+    }
+    if (r.cancelled || _reconnect !== r) {
+      conn.cancelConnection().catch(() => {});
       return;
     }
 
-    // 2. If this disconnect event belongs to an old/stale device that was replaced or we are no longer using it, ignore it
+    const cfg = {
+      serviceUUID: FIRMWARE_SERVICE_UUID,
+      notifyUUID: FIRMWARE_DATA_UUID,
+      writeUUID: FIRMWARE_DATA_UUID,
+    };
+    _device = conn;
+    _config = cfg;
+    _chunkBuffer = '';
+    _reconnect = null;
+    clearTimeout(_reconnectTimer);
+    _reconnectTimer = null;
+    dispatch(ac.configResolved(cfg));
+    dispatch(ac.connectSuccess({ id: conn.id, name: conn.name || r.name }));
+    startNotifications(conn, cfg, dispatch);
+    _armDisconnectHandler(conn, dispatch);
+    const secs = ((Date.now() - r.startedAt) / 1000).toFixed(1);
+    dispatch(
+      ac.log('RECONNECT', `Connected ✅ to ${label} after ${secs}s (attempt ${r.attempt})`),
+    );
+    r.waiters.splice(0).forEach(w => w(true));
+
+    dispatch(ac.handshakeStart());
+    _armHandshakeTimer(dispatch);
+    await _sendJSON({ HANDSHAKE: 'HELLO' }, dispatch);
+    await _catchUpAfterReconnect(r.pending, dispatch);
+  } catch (e) {
+    if (r.cancelled || _reconnect !== r) return;
+    if (conn && _device !== conn) conn.cancelConnection().catch(() => {});
+    const delay =
+      RECONNECT_BACKOFF_MS[Math.min(r.attempt - 1, RECONNECT_BACKOFF_MS.length - 1)];
+    dispatch(
+      ac.log(
+        'RECONNECT',
+        `Attempt ${r.attempt} failed — ${_describeBleError(e)}; retrying in ${delay / 1000}s`,
+      ),
+    );
+    _scheduleReconnectAttempt(r, dispatch, delay);
+  } finally {
+    r.running = false;
+  }
+}
+
+// Commands sent while the link is down wait here (up to LINK_WAIT_MS) for
+// the auto-reconnect instead of failing straight away.
+async function _ensureLink(dispatch) {
+  if (_device && _config) return true;
+  const r = _reconnect;
+  if (!r) return false;
+  dispatch(ac.log('CMD', 'Link down — waiting for reconnect…'));
+  _toastOnce('reconnecting', {
+    message: 'Reconnecting to device…',
+    description: 'Keep your phone near the SOILENZ device.',
+    type: 'info',
+    duration: 2500,
+  });
+  if (!r.running) _scheduleReconnectAttempt(r, dispatch, 0);
+  const ok = await new Promise(resolve => {
+    let done = false;
+    const finish = v => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      const i = r.waiters.indexOf(finish);
+      if (i !== -1) r.waiters.splice(i, 1);
+      resolve(v);
+    };
+    const t = setTimeout(() => finish(false), LINK_WAIT_MS);
+    r.waiters.push(finish);
+  });
+  if (!ok && _reconnect === r) {
+    dispatch(ac.log('CMD', `Device still unreachable after ${LINK_WAIT_MS / 1000}s`));
+    _toastOnce('unreachable', {
+      message: "Can't reach device",
+      description:
+        'Keep your phone near the SOILENZ device and make sure it is switched on, then try again.',
+      type: 'danger',
+      duration: 4000,
+    });
+  }
+  return ok;
+}
+
+// For commands that arm an ack timer: wait for a running reconnect first.
+// Returns true when there is nothing to wait for (connected, Wi-Fi, mock, or
+// simply not connected — _sendJSON then handles that case as before).
+async function _ensureLinkIfReconnecting(dispatch) {
+  if (_mockMode || _isWifi || (_device && _config) || !_reconnect) return true;
+  return _ensureLink(dispatch);
+}
+
+// Ack-waits that were open when the link dropped. Replies sent by the device
+// while the link was down are lost (BLE does not queue them), so ask again.
+function _pendingAcks() {
+  return {
+    soilResult: !!_soilResultAckTimer,
+    soilMotor: !!_soilMotorAckTimer,
+    soilMixing: !!_soilMixingAckTimer,
+    phMotor: !!_phMotorAckTimer,
+  };
+}
+
+async function _catchUpAfterReconnect(p, dispatch) {
+  if (!p) return;
+  const asked = [];
+  if (p.soilResult) {
+    asked.push('soil result');
+    dispatch({ type: 'SOIL_RESULT_ERROR', payload: null });
+    _armSoilResultAckTimer(dispatch);
+    if (!(await _sendJSON({ SOILRESULT: 'GET' }, dispatch))) _clearSoilResultAckTimer();
+  }
+  if (p.soilMotor || p.soilMixing) {
+    asked.push('soil motor status');
+    if (p.soilMotor) _armSoilMotorAckTimer(dispatch);
+    if (p.soilMixing) _armSoilMixingAckTimer(dispatch);
+    await _sendJSON({ CHECKSOILMOTORSTATUS: 'CHECKSOILMOTORSTATUS' }, dispatch);
+  }
+  if (p.phMotor) {
+    asked.push('pH motor status');
+    _armPhMotorAckTimer(dispatch);
+    await _sendJSON({ CHECKMOTORSTATUS: 'CHECKMOTORSTATUS' }, dispatch);
+  }
+  dispatch(
+    ac.log(
+      'RESYNC',
+      asked.length
+        ? `Re-requested after reconnect: ${asked.join(', ')}`
+        : 'Nothing was pending — no catch-up needed',
+    ),
+  );
+}
+
+// Registers the disconnect handler on `conn` (removing any previous one).
+// A successful auto-reconnect arms it again on the new connection.
+function _armDisconnectHandler(conn, dispatch) {
+  _disconnectSub?.remove();
+  // A fresh connection: forget any old "intentional" mark for this id, so a
+  // real drop on it is never mistaken for an earlier user disconnect.
+  _intentionallyDisconnectedDeviceIds.delete(conn.id);
+  const sub = conn.onDisconnected(error => {
+    // One event per connection — later connect attempts to the same id
+    // must not hit this handler.
+    sub.remove();
+    if (_disconnectSub === sub) _disconnectSub = null;
+
+    // 1. Intentional disconnect (user, device switch, logout) — already logged.
+    if (_intentionallyDisconnectedDeviceIds.has(conn.id)) {
+      _intentionallyDisconnectedDeviceIds.delete(conn.id);
+      dispatch(ac.log('DISCONNECT', `Clean intentional disconnect of ${conn.id}`));
+      return;
+    }
+
+    // 2. Stale event for a device we are no longer using.
     if (!_device || _device.id !== conn.id) {
       dispatch(ac.log('DISCONNECT', `Stale disconnect from ${conn.id} ignored (active: ${_device?.id || 'none'})`));
       return;
     }
 
-    dispatch(ac.log('DISCONNECT', `Device ${conn.id} disconnected`));
+    const name = _device.name || conn.name || conn.id;
+    const reason = _describeDisconnect(error);
+    dispatch(ac.log('DISCONNECT', `${name} lost — ${_formatReason(reason)}`));
+
+    const pending = _pendingAcks();
     _clearVersionTimer();
     _clearSysInfoTimer();
     _clearVersionUpdateTimer();
@@ -1380,68 +1734,25 @@ function _armDisconnectHandler(conn, dispatch) {
     _device = null;
     _config = null;
     _chunkBuffer = '';
-    dispatch(ac.disconnect());
 
-    // If the user intentionally disconnected, switched devices or logged out,
-    // do not auto-reconnect
+    // User disconnect / switch / logout in progress: no auto-reconnect.
     if (_isUserDisconnecting || _loggedOut) {
-      dispatch(
-        ac.log('DISCONNECT', 'Clean user-initiated disconnect completed'),
-      );
+      dispatch(ac.disconnect());
+      dispatch(ac.log('DISCONNECT', 'PHONE side — user-initiated disconnect completed'));
       return;
     }
 
-    showMessage({
-      message: 'Device disconnected',
-      description: 'Bluetooth connection lost. Attempting to reconnect…',
-      type: 'danger',
-      duration: 4000,
-    });
-
-    clearTimeout(_reconnectTimer);
-    _reconnectTimer = setTimeout(async () => {
-      if (_isUserDisconnecting || _loggedOut || _device || _intentionallyDisconnectedDeviceIds.has(conn.id)) return;
-      try {
-        dispatch(ac.log('RECONNECT', 'Attempting…'));
-        const r = await bleManager.connectToDevice(conn.id, {
-          timeout: 6_000,
-        });
-        await r.discoverAllServicesAndCharacteristics();
-
-        try {
-          const mtu = await r.requestMTU(512);
-          dispatch(ac.log('RECONNECT', `MTU negotiated: ${mtu}`));
-        } catch (mtuErr) {
-          dispatch(ac.log('RECONNECT', `MTU request non-fatal: ${mtuErr.message}`));
-        }
-
-        const newCfg = {
-          serviceUUID: FIRMWARE_SERVICE_UUID,
-          notifyUUID: FIRMWARE_DATA_UUID,
-          writeUUID: FIRMWARE_DATA_UUID,
-        };
-        _device = r;
-        _config = newCfg;
-        dispatch(ac.configResolved(newCfg));
-        dispatch(ac.connectSuccess({ id: r.id, name: r.name }));
-        startNotifications(r, newCfg, dispatch);
-        dispatch(ac.handshakeStart());
-        _armHandshakeTimer(dispatch);
-        _sendJSON({ HANDSHAKE: 'HELLO' }, dispatch);
-        dispatch(ac.log('RECONNECT', 'Success ✅'));
-
-        _armDisconnectHandler(r, dispatch);
-      } catch (e) {
-        dispatch(ac.log('RECONNECT', `Failed: ${e.message}`));
-      }
-    }, 2_000);
+    // No red toast: the device card shows "Reconnecting…" and commands wait
+    // for the link (see _ensureLink).
+    _startAutoReconnect(conn.id, name, pending, dispatch);
   });
+  _disconnectSub = sub;
 }
 
 export const connectDevice = rawDevice => async dispatch => {
   _loggedOut = false;
-  clearTimeout(_reconnectTimer);
-  _reconnectTimer = null;
+  // A manual connect replaces any background auto-reconnect.
+  _stopAutoReconnect(dispatch, `manual connect to ${rawDevice.name || rawDevice.id}`);
   clearTimeout(_scanTimer);
   bleManager.stopDeviceScan();
   dispatch(ac.scanStop());
@@ -1455,7 +1766,10 @@ export const connectDevice = rawDevice => async dispatch => {
       return;
     }
     dispatch(
-      ac.log('CONNECT', `Switching device from ${_device.id} to ${rawDevice.id}`),
+      ac.log(
+        'DISCONNECT',
+        `PHONE side — switched from ${_device.name || _device.id} to ${rawDevice.name || rawDevice.id}`,
+      ),
     );
     _intentionallyDisconnectedDeviceIds.add(_device.id);
     _isUserDisconnecting = true;
@@ -1526,17 +1840,25 @@ export const connectDevice = rawDevice => async dispatch => {
 // disconnect/reconnect toasts, no stray commands) until the next connect.
 export const bleLogout = () => async dispatch => {
   _loggedOut = true;
-  clearTimeout(_reconnectTimer);
-  _reconnectTimer = null;
+  _stopAutoReconnect(dispatch, 'logged out');
   dispatch(stopScan());
-  await dispatch(disconnectDevice());
+  await dispatch(disconnectDevice('logged out'));
 };
 
-export const disconnectDevice = () => async dispatch => {
-  dispatch(ac.log('DISCONNECT', 'User initiated'));
+// reason: shown in the log — 'disconnected by user' (default), 'logged out',
+// 'switching to Wi-Fi'…
+export const disconnectDevice = reasonArg => async dispatch => {
+  const reason =
+    typeof reasonArg === 'string' && reasonArg ? reasonArg : 'disconnected by user';
+  const who = _device?.name || _device?.id || _reconnect?.name;
+  dispatch(
+    ac.log(
+      'DISCONNECT',
+      who ? `PHONE side — ${reason} (${who})` : `PHONE side — ${reason}`,
+    ),
+  );
   _isUserDisconnecting = true;
-  clearTimeout(_reconnectTimer);
-  _reconnectTimer = null;
+  _stopAutoReconnect(dispatch, reason);
   clearTimeout(_scanTimer);
   _clearVersionTimer();
   _clearSysInfoTimer();
@@ -1590,7 +1912,7 @@ export const connectWifiDevice = (host = '192.168.4.1', port = 8765) => async di
   dispatch(ac.scanStop());
 
   // Cleanly disconnect any active connection first
-  await dispatch(disconnectDevice());
+  await dispatch(disconnectDevice('switching to Wi-Fi'));
 
   const targetHost = String(host || '192.168.4.1').trim();
   const targetPort = Number(port) || 8765;
@@ -1742,6 +2064,7 @@ export const cmdStartPhTestMotorEc = () => async dispatch => {
     type: 'info',
     duration: 2000,
   });
+  if (!(await _ensureLinkIfReconnecting(dispatch))) return false;
   _armPhMotorAckTimer(dispatch);
   const ok = await _sendJSON({ PHTEST: 'START_EC' }, dispatch);
   if (!ok) _clearPhMotorAckTimer();
@@ -1758,6 +2081,7 @@ export const cmdStartPhTestMotorPh = () => async dispatch => {
     type: 'info',
     duration: 2000,
   });
+  if (!(await _ensureLinkIfReconnecting(dispatch))) return false;
   _armPhMotorAckTimer(dispatch);
   const ok = await _sendJSON({ PHTEST: 'START_PH' }, dispatch);
   if (!ok) _clearPhMotorAckTimer();
@@ -1833,6 +2157,7 @@ export const cmdStartSoilTest = () => async dispatch => {
     type: 'info',
     duration: 2000,
   });
+  if (!(await _ensureLinkIfReconnecting(dispatch))) return false;
   _armSoilMotorAckTimer(dispatch);
   const ok = await _sendJSON({ SOILTEST: 'START' }, dispatch);
   if (!ok) _clearSoilMotorAckTimer();
@@ -1857,6 +2182,7 @@ export const cmdCheckSoilSensorStatus = () => dispatch =>
   _sendJSON({ CHECKSOILSENSORSTATUS: 'CHECKSOILSENSORSTATUS' }, dispatch);
 export const cmdGetSoilResult = () => async dispatch => {
   dispatch({ type: 'SOIL_RESULT_ERROR', payload: null });
+  if (!(await _ensureLinkIfReconnecting(dispatch))) return false;
   _armSoilResultAckTimer(dispatch);
   const ok = await _sendJSON({ SOILRESULT: 'GET' }, dispatch);
   if (!ok) _clearSoilResultAckTimer();

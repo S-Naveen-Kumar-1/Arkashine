@@ -6,6 +6,7 @@ import axios from 'axios';
 import axiosMiddleware from 'redux-axios-middleware';
 import { BASE_URL } from '../ApiConfig';
 import { startApiLog, finishApiLog } from '../utils/apiLog';
+import { startBleLogPersistence } from '../utils/bleLogStorage';
 
 
 import authReducer from './reducers/authReducer';
@@ -83,6 +84,9 @@ export const store = legacy_createStore(
     }),
   ),
 );
+
+// BLE debug log survives app restarts (debug panel → Share State).
+startBleLogPersistence(store);
 
 // ─── Request interceptor — attach access token ────────────────────────────────
 client.interceptors.request.use(

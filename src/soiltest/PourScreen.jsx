@@ -18,11 +18,14 @@ import { Spacing, Radius, Shadow } from '../theme';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import ActiveFarmerBanner from '../components/ActiveFarmerBanner';
 import ActiveDeviceBanner from '../components/ActiveDeviceBanner';
+import KeepNearDeviceNote from '../components/KeepNearDeviceNote';
+import useKeepScreenOn from '../hooks/useKeepScreenOn';
 
 export default function PourScreen({ navigation, route }) {
   const dispatch = useDispatch();
   const theme = useTheme();
   const T = theme.colors;
+  useKeepScreenOn();
 
   // ✅ FIX: persist animated values
   const dropAnim = useRef(new Animated.Value(0)).current;
@@ -106,6 +109,7 @@ export default function PourScreen({ navigation, route }) {
       />
       <ActiveFarmerBanner allowSelect />
       <ActiveDeviceBanner ref={deviceBannerRef} deviceType="soilsaathi" allowSelect />
+      <KeepNearDeviceNote />
 
       <ScrollView
         style={{ flex: 1 }}

@@ -41,9 +41,12 @@ import {
   BLE_DEVICE_VERSION,
   BLE_VERSION_UPDATE,
   BLE_SYSTEM_INFO,
+  BLE_DEBUG_RESTORE,
+  BLE_LINK_LOST,
+  BLE_RECONNECT_STOPPED,
 } from '../../config/actionTypes';
 
-const MAX_LOGS = 300;
+const MAX_LOGS = 500;
 
 const EMPTY_SENSOR = {
   pH: null, // firmware "pH"
@@ -71,6 +74,12 @@ const init = {
   connectingDeviceId: null,
   device: null,
   error: null,
+
+  // Auto-reconnect after an unexpected drop. While true the link is down but
+  // the app is reconnecting in the background (autoConnect) and the test
+  // state below is kept, so a short drop does not lose the running test.
+  reconnecting: false,
+  reconnectingDevice: null, // { id, name }
 
   // UUID config
   bleConfig: null,
@@ -192,7 +201,27 @@ export default function bleReducer(state = init, action) {
         connected: true,
         device: action.payload,
         error: null,
+        reconnecting: false,
+        reconnectingDevice: null,
       };
+
+    // Unexpected drop: mark the link down but keep sensor/test/result state —
+    // the auto-reconnect restores the link and the test continues.
+    case BLE_LINK_LOST:
+      return {
+        ...state,
+        connected: false,
+        connecting: false,
+        connectingDeviceId: null,
+        device: null,
+        bleConfig: null,
+        handshakeStatus: null,
+        handshakeRaw: null,
+        reconnecting: true,
+        reconnectingDevice: action.payload,
+      };
+    case BLE_RECONNECT_STOPPED:
+      return { ...state, reconnecting: false, reconnectingDevice: null };
     case BLE_CONNECT_FAILED:
       return {
         ...state,
@@ -205,6 +234,8 @@ export default function bleReducer(state = init, action) {
     case BLE_DISCONNECT:
       return {
         ...state,
+        reconnecting: false,
+        reconnectingDevice: null,
         deviceVersion: null,
         systemInfo: null,
         connected: false,
@@ -293,6 +324,16 @@ export default function bleReducer(state = init, action) {
       };
     case BLE_DEBUG_CLEAR:
       return { ...state, debugLogs: [] };
+    // Logs saved by the previous app session — appended after anything
+    // already logged in this session (newest first).
+    case BLE_DEBUG_RESTORE:
+      return {
+        ...state,
+        debugLogs: [...state.debugLogs, ...(action.payload || [])].slice(
+          0,
+          MAX_LOGS,
+        ),
+      };
     case CAL_POINT_DONE: {
       const { type, value, voltage } = action.payload;
 

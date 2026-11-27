@@ -54,6 +54,7 @@ import { fetchDeviceFieldThresholds, fetchReportDevices } from '../redux/actions
 import { getUserDevices } from '../redux/actions';
 import ActiveFarmerBanner from '../components/ActiveFarmerBanner';
 import ActiveDeviceBanner from '../components/ActiveDeviceBanner';
+import useKeepScreenOn from '../hooks/useKeepScreenOn';
 
 const { width: SW } = Dimensions.get('window');
 const PAD = Spacing.lg ?? 16;
@@ -1704,6 +1705,9 @@ export function SoilResultsScreen({ navigation, route }) {
   // ── Check if we have any data to show ──────────────────────────────────
   const hasData = soilData && Object.keys(soilData).length > 0;
   const hasMappedData = mapped.some(m => m.value !== null);
+
+  // Keep the screen on (BLE link alive) until the results have arrived.
+  useKeepScreenOn(!hasData);
 
   // ─────────────────────────────────────────────────────────────────────────
   // RENDER

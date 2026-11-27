@@ -25,8 +25,11 @@ import {
 } from '../redux/actions/bleActions';
 import ActiveFarmerBanner from '../components/ActiveFarmerBanner';
 import ActiveDeviceBanner from '../components/ActiveDeviceBanner';
+import KeepNearDeviceNote from '../components/KeepNearDeviceNote';
+import useKeepScreenOn from '../hooks/useKeepScreenOn';
 
 export function SensorScreen({ navigation, route }) {
+  useKeepScreenOn();
   const { connected, device } = useSelector(s => s.ble);
   const soilSathiData = useSelector(s => s.soilsaathi);
   const theme = useTheme();
@@ -292,6 +295,7 @@ export function SensorScreen({ navigation, route }) {
       />
       <ActiveFarmerBanner />
       <ActiveDeviceBanner deviceType="soilsaathi" />
+      <KeepNearDeviceNote />
 
       <ScrollView
         style={{ flex: 1 }}
